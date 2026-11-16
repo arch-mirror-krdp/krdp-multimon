@@ -47,7 +47,7 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
             onPacketReceived(packet);
         });
         QObject::connect(encodedStream.get(), &PipeWireEncodedStream::sizeChanged, this, [this](const QSize &newSize) {
-            m_stream->setSize(newSize);
+            m_stream->setSize(this, newSize);
         });
         QObject::connect(encodedStream.get(), &PipeWireEncodedStream::cursorChanged, m_stream, &VideoStream::cursorChanged);
         if (nodeId != 0) {
@@ -77,7 +77,7 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
             },
             Qt::QueuedConnection);
         QObject::connect(sourceStream.get(), &PipeWireSourceStream::streamParametersChanged, this, [this]() {
-            m_stream->setSize(sourceStream->size());
+            m_stream->setSize(this, sourceStream->size());
         });
         QObject::connect(
             sourceStream.get(),
@@ -110,7 +110,7 @@ void VideoStreamSurface::setActiveEncodingMode(VideoStream::EncodingMode mode, q
 
 void VideoStreamSurface::queueFrame(const VideoFrame &frame)
 {
-    m_stream->queueFrame(frame);
+    m_stream->queueFrame(this, frame);
 }
 
 void VideoStreamSurface::setStreamingEnabled(bool enabled)
@@ -181,7 +181,7 @@ void VideoStreamSurface::setPipeWireSource(quint32 newNodeId, quint64 newObjectS
         return;
     }
 
-    m_stream->setSize(sourceStream->size());
+    m_stream->setSize(this, sourceStream->size());
     sourceStream->setActive(m_stream->streamingEnabled());
 }
 

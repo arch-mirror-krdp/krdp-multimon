@@ -20,6 +20,7 @@
 #include <thread>
 
 #include <QDateTime>
+#include <QPointer>
 #include <QQueue>
 #include <QSet>
 
@@ -149,7 +150,12 @@ public:
 
     RdpConnection *session;
     std::optional<EncodingMode> activeEncodingMode;
-    std::unique_ptr<VideoStreamSurface> surface;
+    // One per monitor, never empty. Mutated only on the main thread with surfacesMutex held;
+    // other threads hold surfacesMutex while using it.
+    std::vector<std::unique_ptr<VideoStreamSurface>> surfaces;
+    std::mutex surfacesMutex;
+    bool layoutDirty = false; // guarded by surfacesMutex
+    size_t nextSurface = 0; // round robin, submission thread only
 
     RdpGfxContextPtr gfxContext = RdpGfxContextPtr(nullptr, rdpgfx_server_context_free);
     ProgressiveContextPtr progressive = ProgressiveContextPtr(nullptr, progressive_context_free);
@@ -163,8 +169,7 @@ public:
     bool channelOpen = false;
 
     std::jthread frameSubmissionThread;
-    std::mutex frameQueueMutex;
-    QQueue<VideoFrame> frameQueue;
+    std::mutex frameQueueMutex; // guards every VideoStreamSurface::frameQueue
     QSet<uint32_t> pendingFrames;
     bool frameAcknowledgementSuspended = false;
     std::mutex pendingFramesMutex;
@@ -250,7 +255,9 @@ VideoStream::VideoStream(RdpConnection *session)
     , d(std::make_unique<Private>())
 {
     d->session = session;
-    d->surface = std::make_unique<VideoStreamSurface>(this);
+    // Never reallocate: the connection thread may read front() while the layout changes
+    d->surfaces.reserve(MaximumMonitorCount);
+    d->surfaces.push_back(std::make_unique<VideoStreamSurface>(this));
 }
 
 void VideoStream::setActiveEncodingMode(EncodingMode mode)
@@ -261,20 +268,26 @@ void VideoStream::setActiveEncodingMode(EncodingMode mode)
 
     {
         std::lock_guard lock(d->frameQueueMutex);
-        d->frameQueue.clear();
+        for (const auto &surface : d->surfaces) {
+            surface->frameQueue.clear();
+        }
     }
-    d->surface->setActiveEncodingMode(mode, d->quality, d->requestedFrameRate.load());
+    for (const auto &surface : d->surfaces) {
+        surface->setActiveEncodingMode(mode, d->quality, d->requestedFrameRate.load());
+    }
     d->activeEncodingMode = mode;
 }
 
-void VideoStream::setSize(const QSize &newSize)
+void VideoStream::setSize(VideoStreamSurface *surface, const QSize &newSize)
 {
-    if (d->surface->size == newSize) {
+    if (surface->size == newSize) {
         return;
     }
 
-    d->surface->size = newSize;
-    Q_EMIT sizeChanged(newSize);
+    surface->size = newSize;
+    if (surface == d->surfaces.front().get()) {
+        Q_EMIT sizeChanged(newSize);
+    }
 }
 
 bool VideoStream::streamingEnabled() const
@@ -326,7 +339,7 @@ bool VideoStream::initialize()
 
     // Clients like mstsc only send a monitor layout when their window changes, so start
     // from the desktop size the client asked for when connecting.
-    if (!d->surface->requestedSize.isValid()) {
+    if (!d->surfaces.front()->requestedSize.isValid()) {
         auto settings = d->session->rdpPeerContext()->settings;
         const QSize clientSize(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth), freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
         if (!clientSize.isEmpty()) {
@@ -346,18 +359,31 @@ bool VideoStream::initialize()
                 continue;
             }
 
-            VideoFrame nextFrame;
+            bool sent = false;
             {
-                std::unique_lock lock(d->frameQueueMutex);
-                if (!d->frameQueue.isEmpty()) {
-                    nextFrame = d->frameQueue.takeFirst();
+                std::lock_guard surfacesLock(d->surfacesMutex);
+                const size_t count = d->surfaces.size();
+                for (size_t i = 0; i < count && !sent; ++i) {
+                    const size_t index = (d->nextSurface + i) % count;
+                    auto &surface = *d->surfaces[index];
+                    VideoFrame nextFrame;
+                    {
+                        std::lock_guard lock(d->frameQueueMutex);
+                        if (!surface.frameQueue.isEmpty()) {
+                            nextFrame = surface.frameQueue.takeFirst();
+                        }
+                    }
+                    if (nextFrame.size.isEmpty()) {
+                        continue;
+                    }
+                    d->nextSurface = (index + 1) % count;
+                    sendFrame(surface, nextFrame);
+                    sent = true;
                 }
             }
-            if (nextFrame.size.isEmpty()) {
+            if (!sent) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1000) / d->requestedFrameRate.load());
-                continue;
             }
-            sendFrame(nextFrame);
         }
     });
 
@@ -368,11 +394,13 @@ bool VideoStream::initialize()
 
 void VideoStream::close()
 {
-    if (d->surface->encodedStream) {
-        d->surface->encodedStream->stop();
-    }
-    if (d->surface->sourceStream) {
-        d->surface->sourceStream->stopStreaming();
+    for (const auto &surface : d->surfaces) {
+        if (surface->encodedStream) {
+            surface->encodedStream->stop();
+        }
+        if (surface->sourceStream) {
+            surface->sourceStream->stopStreaming();
+        }
     }
     if (d->frameSubmissionThread.joinable()) {
         d->frameSubmissionThread.request_stop();
@@ -386,10 +414,15 @@ void VideoStream::close()
     }
     {
         std::lock_guard lock(d->frameQueueMutex);
-        d->frameQueue.clear();
+        for (const auto &surface : d->surfaces) {
+            surface->frameQueue.clear();
+        }
     }
 
-    destroySurface();
+    {
+        std::lock_guard lock(d->surfacesMutex);
+        destroySurfaces();
+    }
 
     if (d->gfxContext) {
         if (d->channelOpen) {
@@ -406,35 +439,42 @@ void VideoStream::close()
 
 void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
 {
+    queueFrame(d->surfaces.front().get(), frame);
+}
+
+void VideoStream::queueFrame(VideoStreamSurface *surface, const KRdp::VideoFrame &frame)
+{
     if (d->session->state() != RdpConnection::State::Streaming || !d->enabled) {
         return;
     }
     d->producedFrames.fetch_add(1, std::memory_order_relaxed);
 
+    auto &frameQueue = surface->frameQueue;
     if (d->activeEncodingMode == EncodingMode::H264) {
         std::lock_guard lock(d->frameQueueMutex);
         if (frame.isKeyFrame) {
-            d->frameQueue.clear();
+            frameQueue.clear();
         }
-        d->frameQueue.append(frame);
+        frameQueue.append(frame);
     } else if (d->activeEncodingMode == EncodingMode::Progressive) {
         std::lock_guard lock(d->frameQueueMutex);
         // for the raster path we only need to keep the latest frame, but accumulate damage
         QRegion lastDamage;
-        if (!d->frameQueue.isEmpty()) {
-            lastDamage = d->frameQueue.last().damage;
-            d->frameQueue.clear();
+        if (!frameQueue.isEmpty()) {
+            lastDamage = frameQueue.last().damage;
+            frameQueue.clear();
         }
         VideoFrame nextFrame = frame;
         nextFrame.damage += lastDamage;
-        d->frameQueue.append(std::move(nextFrame));
+        frameQueue.append(std::move(nextFrame));
     }
     updateBackpressure();
 }
 
 void VideoStream::reset()
 {
-    d->surface->pendingReset = true;
+    std::lock_guard lock(d->surfacesMutex);
+    d->layoutDirty = true;
 }
 
 bool VideoStream::enabled() const
@@ -459,12 +499,16 @@ void VideoStream::setStreamingEnabled(bool enabled)
     }
 
     d->streamingEnabled = enabled;
-    d->surface->setStreamingEnabled(enabled);
+    for (const auto &surface : d->surfaces) {
+        surface->setStreamingEnabled(enabled);
+    }
 }
 
 void VideoStream::applyQuality()
 {
-    d->surface->setVideoQuality(d->quality);
+    for (const auto &surface : d->surfaces) {
+        surface->setVideoQuality(d->quality);
+    }
 }
 
 void VideoStream::setVideoQuality(quint8 quality)
@@ -498,12 +542,119 @@ void VideoStream::seedQuality(quint8 quality)
 
 void VideoStream::setRequestedSize(const QSize &size)
 {
-    d->surface->setRequestedSize(size);
+    d->surfaces.front()->setRequestedSize(size);
 }
 
 void VideoStream::setPipeWireSource(quint32 nodeId, quint64 objectSerial, int fd)
 {
-    d->surface->setPipeWireSource(nodeId, objectSerial, fd);
+    d->surfaces.front()->setPipeWireSource(nodeId, objectSerial, fd);
+}
+
+MonitorLayout VideoStream::clientMonitorLayout() const
+{
+    auto settings = d->session->rdpPeerContext()->settings;
+    MonitorLayout layout;
+    const UINT32 count = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
+    for (UINT32 i = 0; i < count; ++i) {
+        auto monitor = static_cast<const rdpMonitor *>(freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, i));
+        if (monitor) {
+            layout.append({QRect(monitor->x, monitor->y, monitor->width, monitor->height), monitor->is_primary != 0});
+        }
+    }
+    // Single-monitor clients usually send no monitor data at all
+    if (layout.isEmpty()) {
+        const QSize size(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth), freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
+        layout.append({QRect(QPoint(0, 0), size), true});
+    }
+    return layout;
+}
+
+void VideoStream::setLayout(const MonitorLayout &layout)
+{
+    if (!isValidLayout(layout)) {
+        qCWarning(KRDP) << "Ignoring invalid monitor layout with" << layout.size() << "monitors, bounds" << layoutBounds(layout);
+        return;
+    }
+    if (layout.size() == 1 && d->surfaces.size() == 1) {
+        // A single monitor behaves exactly like the classic single-surface path
+        setRequestedSize(layout.first().geometry.size());
+        return;
+    }
+
+    qCDebug(KRDP) << "Applying monitor layout:";
+    for (const auto &monitor : layout) {
+        qCDebug(KRDP) << "  " << monitor.geometry << (monitor.primary ? "primary" : "");
+    }
+
+    const bool hasPrimary = std::any_of(layout.cbegin(), layout.cend(), [](const Monitor &monitor) {
+        return monitor.primary;
+    });
+    const size_t oldCount = d->surfaces.size();
+    std::vector<std::unique_ptr<VideoStreamSurface>> removed;
+    {
+        std::lock_guard lock(d->surfacesMutex);
+        while (d->surfaces.size() > size_t(layout.size())) {
+            destroySurface(*d->surfaces.back());
+            removed.push_back(std::move(d->surfaces.back()));
+            d->surfaces.pop_back();
+        }
+        while (d->surfaces.size() < size_t(layout.size())) {
+            d->surfaces.push_back(std::make_unique<VideoStreamSurface>(this));
+        }
+        for (qsizetype i = 0; i < layout.size(); ++i) {
+            d->surfaces[i]->origin = normalizedGeometry(layout, i).topLeft();
+            d->surfaces[i]->primary = hasPrimary ? layout[i].primary : i == 0;
+        }
+        d->layoutDirty = true;
+    }
+
+    for (const auto &surface : removed) {
+        if (surface->encodedStream) {
+            surface->encodedStream->stop();
+        }
+        if (surface->sourceStream) {
+            surface->sourceStream->stopStreaming();
+        }
+    }
+    removed.clear();
+
+    for (size_t i = oldCount; i < d->surfaces.size(); ++i) {
+        if (d->activeEncodingMode) {
+            d->surfaces[i]->setActiveEncodingMode(*d->activeEncodingMode, d->quality, d->requestedFrameRate.load());
+        }
+    }
+
+    const bool firstResized = d->surfaces.front()->requestedSize != layout.first().geometry.size();
+    for (qsizetype i = 0; i < layout.size(); ++i) {
+        d->surfaces[i]->setRequestedSize(layout[i].geometry.size());
+    }
+    // The pending reset is applied on the next frame. A resized monitor renegotiates and produces
+    // one; for pure moves/removals make the first monitor produce one.
+    if (!firstResized) {
+        restartSurface(d->surfaces.front().get());
+    }
+}
+
+void VideoStream::setMonitorPipeWireSource(int index, quint32 nodeId, quint64 objectSerial)
+{
+    if (index < 0 || size_t(index) >= d->surfaces.size()) {
+        qCWarning(KRDP) << "PipeWire source for unknown monitor" << index;
+        return;
+    }
+    d->surfaces[index]->setPipeWireSource(nodeId, objectSerial, -1);
+}
+
+void VideoStream::restartSurface(VideoStreamSurface *surface)
+{
+    if (!d->activeEncodingMode || surface->nodeId == 0) {
+        return;
+    }
+    {
+        std::lock_guard lock(d->frameQueueMutex);
+        surface->frameQueue.clear();
+    }
+    // Reconnecting to the node makes KWin render a full frame and the new encoder start with a key frame
+    surface->setActiveEncodingMode(*d->activeEncodingMode, d->quality, d->requestedFrameRate.load());
 }
 
 bool VideoStream::onChannelIdAssigned(uint32_t channelId)
@@ -522,8 +673,9 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
     if (d->capsConfirmed) {
         qCDebug(KRDP) << "GFX channel reset (re-advertisement), resetting surface state";
         d->capsConfirmed = false;
-        d->surface->pendingReset = true;
-        destroySurface();
+        std::lock_guard lock(d->surfacesMutex);
+        d->layoutDirty = true;
+        destroySurfaces();
     }
 
     auto capsSets = capsAdvertise->capsSets;
@@ -638,12 +790,12 @@ uint32_t VideoStream::onFrameAcknowledge(const RDPGFX_FRAME_ACKNOWLEDGE_PDU *fra
 
 void VideoStream::onPacketReceived(const PipeWireEncodedStream::Packet &data)
 {
-    d->surface->onPacketReceived(data);
+    d->surfaces.front()->onPacketReceived(data);
 }
 
 void VideoStream::onFrameReceived(const PipeWireFrame &data)
 {
-    d->surface->onFrameReceived(data);
+    d->surfaces.front()->onFrameReceived(data);
 }
 
 bool VideoStream::openChannel()
@@ -664,7 +816,7 @@ bool VideoStream::openChannel()
     return true;
 }
 
-void VideoStream::destroySurface()
+void VideoStream::destroySurfaces()
 {
     {
         std::lock_guard lock(d->pendingFramesMutex);
@@ -672,7 +824,14 @@ void VideoStream::destroySurface()
         d->frameAcknowledgementSuspended = false;
     }
 
-    auto &surface = d->surface->surface;
+    for (const auto &surface : d->surfaces) {
+        destroySurface(*surface);
+    }
+}
+
+void VideoStream::destroySurface(VideoStreamSurface &streamSurface)
+{
+    auto &surface = streamSurface.surface;
     if (surface.id == 0) {
         return;
     }
@@ -703,73 +862,135 @@ void VideoStream::destroySurface()
     surface = Surface{};
 }
 
-void VideoStream::performReset(QSize newSize)
+// Called on the submission thread with surfacesMutex held.
+void VideoStream::performReset(VideoStreamSurface &trigger, QSize newSize)
 {
-    auto &surface = d->surface->surface;
-    if (!d->gfxContext) {
-        auto settings = d->session->rdpPeerContext()->settings;
-        freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, newSize.width());
-        freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, newSize.height());
-        d->session->rdpPeerContext()->update->DesktopResize(d->session->rdpPeerContext());
-        surface.size = newSize;
-        return;
+    d->layoutDirty = false;
+    for (const auto &surface : d->surfaces) {
+        surface->pendingReset = false;
     }
 
-    destroySurface();
-
-    RDPGFX_RESET_GRAPHICS_PDU resetGraphicsPdu;
-    resetGraphicsPdu.width = newSize.width();
-    resetGraphicsPdu.height = newSize.height();
-    resetGraphicsPdu.monitorCount = 1;
-
-    MONITOR_DEF monitor = {};
-    monitor.left = 0;
-    monitor.right = newSize.width();
-    monitor.top = 0;
-    monitor.bottom = newSize.height();
-    monitor.flags = MONITOR_PRIMARY;
-    resetGraphicsPdu.monitorDefArray = &monitor;
-    UINT status = d->gfxContext->ResetGraphics(d->gfxContext.get(), &resetGraphicsPdu);
-    if (status != CHANNEL_RC_OK) {
-        qCWarning(KRDP) << "ResetGraphics failed" << status << "for size" << newSize;
-        return;
-    }
-
-    RDPGFX_CREATE_SURFACE_PDU createSurfacePdu;
-    createSurfacePdu.width = newSize.width();
-    createSurfacePdu.height = newSize.height();
-    const uint16_t surfaceId = d->nextSurfaceId++;
-    createSurfacePdu.surfaceId = surfaceId;
-    createSurfacePdu.pixelFormat = GFX_PIXEL_FORMAT_XRGB_8888;
-    status = d->gfxContext->CreateSurface(d->gfxContext.get(), &createSurfacePdu);
-    if (status != CHANNEL_RC_OK) {
-        qCWarning(KRDP) << "CreateSurface failed" << status << "surface" << surfaceId << "size" << newSize;
-        return;
-    }
-
-    surface = Surface{
-        .id = surfaceId,
-        .codecContextId = d->activeEncodingMode == EncodingMode::Progressive ? ProgressiveCodecContextId : 0,
-        .size = newSize,
-    };
-
-    if (d->activeEncodingMode == EncodingMode::Progressive) {
-        if (progressive_create_surface_context(d->progressive.get(), surfaceId, newSize.width(), newSize.height()) < 0) {
-            qCWarning(KRDP) << "Failed to create progressive surface context";
-            destroySurface();
-            return;
+    // Each monitor's rectangle in the output buffer. The triggering frame is authoritative for its
+    // monitor; the others use their latest stream size, or the requested size until it is known.
+    std::vector<QRect> rects;
+    QRect bounds;
+    QPoint primaryOrigin = trigger.origin;
+    for (const auto &surface : d->surfaces) {
+        const QSize size = surface.get() == &trigger ? newSize : (surface->size.isEmpty() ? surface->requestedSize : surface->size);
+        rects.emplace_back(surface->origin, size);
+        bounds |= rects.back();
+        if (surface->primary) {
+            primaryOrigin = surface->origin;
         }
     }
+    // Origins are never negative, so the output buffer starts at 0,0
+    const QSize desktopSize(bounds.right() + 1, bounds.bottom() + 1);
 
-    RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU mapSurfaceToOutputPdu;
-    mapSurfaceToOutputPdu.outputOriginX = 0;
-    mapSurfaceToOutputPdu.outputOriginY = 0;
-    mapSurfaceToOutputPdu.surfaceId = surfaceId;
-    status = d->gfxContext->MapSurfaceToOutput(d->gfxContext.get(), &mapSurfaceToOutputPdu);
-    if (status != CHANNEL_RC_OK) {
-        qCWarning(KRDP) << "MapSurfaceToOutput failed" << status << "surface" << surfaceId;
-        destroySurface();
+    if (!d->gfxContext) {
+        auto settings = d->session->rdpPeerContext()->settings;
+        freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, desktopSize.width());
+        freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, desktopSize.height());
+        d->session->rdpPeerContext()->update->DesktopResize(d->session->rdpPeerContext());
+        trigger.surface.size = newSize;
+        return;
     }
+
+    destroySurfaces();
+
+    // MONITOR_DEF coordinates are relative to the primary monitor. Its right/bottom are inclusive;
+    // the single-monitor path keeps the exclusive values it always sent.
+    const int inclusive = d->surfaces.size() > 1 ? 1 : 0;
+    std::vector<MONITOR_DEF> monitors;
+    for (size_t i = 0; i < d->surfaces.size(); ++i) {
+        if (rects[i].isEmpty()) {
+            continue;
+        }
+        MONITOR_DEF monitor = {};
+        monitor.left = rects[i].left() - primaryOrigin.x();
+        monitor.top = rects[i].top() - primaryOrigin.y();
+        monitor.right = monitor.left + rects[i].width() - inclusive;
+        monitor.bottom = monitor.top + rects[i].height() - inclusive;
+        monitor.flags = d->surfaces[i]->primary ? MONITOR_PRIMARY : 0;
+        monitors.push_back(monitor);
+    }
+
+    RDPGFX_RESET_GRAPHICS_PDU resetGraphicsPdu;
+    resetGraphicsPdu.width = desktopSize.width();
+    resetGraphicsPdu.height = desktopSize.height();
+    resetGraphicsPdu.monitorCount = monitors.size();
+    resetGraphicsPdu.monitorDefArray = monitors.data();
+    UINT status = d->gfxContext->ResetGraphics(d->gfxContext.get(), &resetGraphicsPdu);
+    if (status != CHANNEL_RC_OK) {
+        qCWarning(KRDP) << "ResetGraphics failed" << status << "for size" << desktopSize << "monitors" << monitors.size();
+        return;
+    }
+    if (d->surfaces.size() > 1) {
+        qCDebug(KRDP) << "ResetGraphics" << desktopSize << "with" << monitors.size() << "monitors";
+    }
+
+    for (size_t i = 0; i < d->surfaces.size(); ++i) {
+        auto &streamSurface = *d->surfaces[i];
+        const QRect rect = rects[i];
+        if (rect.isEmpty()) {
+            continue;
+        }
+
+        RDPGFX_CREATE_SURFACE_PDU createSurfacePdu;
+        createSurfacePdu.width = rect.width();
+        createSurfacePdu.height = rect.height();
+        const uint16_t surfaceId = d->nextSurfaceId++;
+        createSurfacePdu.surfaceId = surfaceId;
+        createSurfacePdu.pixelFormat = GFX_PIXEL_FORMAT_XRGB_8888;
+        status = d->gfxContext->CreateSurface(d->gfxContext.get(), &createSurfacePdu);
+        if (status != CHANNEL_RC_OK) {
+            qCWarning(KRDP) << "CreateSurface failed" << status << "surface" << surfaceId << "size" << rect.size();
+            continue;
+        }
+
+        streamSurface.surface = Surface{
+            .id = surfaceId,
+            .codecContextId = d->activeEncodingMode == EncodingMode::Progressive ? ProgressiveCodecContextId : 0,
+            .size = rect.size(),
+        };
+
+        if (d->activeEncodingMode == EncodingMode::Progressive) {
+            if (progressive_create_surface_context(d->progressive.get(), surfaceId, rect.width(), rect.height()) < 0) {
+                qCWarning(KRDP) << "Failed to create progressive surface context";
+                destroySurface(streamSurface);
+                continue;
+            }
+        }
+
+        RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU mapSurfaceToOutputPdu;
+        mapSurfaceToOutputPdu.outputOriginX = rect.x();
+        mapSurfaceToOutputPdu.outputOriginY = rect.y();
+        mapSurfaceToOutputPdu.surfaceId = surfaceId;
+        status = d->gfxContext->MapSurfaceToOutput(d->gfxContext.get(), &mapSurfaceToOutputPdu);
+        if (status != CHANNEL_RC_OK) {
+            qCWarning(KRDP) << "MapSurfaceToOutput failed" << status << "surface" << surfaceId;
+            destroySurface(streamSurface);
+            continue;
+        }
+
+        // The other monitors lost their surface content: get a full frame from each of them
+        if (&streamSurface != &trigger) {
+            streamSurface.awaitingKeyFrame = true;
+            streamSurface.fullDamage = true;
+            scheduleRestart(streamSurface);
+        }
+    }
+}
+
+void VideoStream::scheduleRestart(VideoStreamSurface &streamSurface)
+{
+    QMetaObject::invokeMethod(
+        this,
+        [this, surface = QPointer<VideoStreamSurface>(&streamSurface)]() {
+            if (surface) {
+                restartSurface(surface);
+            }
+        },
+        Qt::QueuedConnection);
 }
 
 double VideoStream::effectiveProducerFps()
@@ -860,7 +1081,10 @@ void VideoStream::updateAdaptiveQuality()
     }
 
     const int fps = std::max(1, d->requestedFrameRate.load());
-    const double pixels = double(d->surface->size.width()) * double(d->surface->size.height());
+    double pixels = 0.0;
+    for (const auto &surface : d->surfaces) {
+        pixels += double(surface->size.width()) * double(surface->size.height());
+    }
     if (pixels <= 0.0) {
         return;
     }
@@ -900,7 +1124,8 @@ bool VideoStream::hasInFlightCapacity() const
     return d->pendingFrames.size() < d->maxInFlight.load();
 }
 
-void VideoStream::sendFrame(const VideoFrame &frame)
+// Called on the submission thread with surfacesMutex held.
+void VideoStream::sendFrame(VideoStreamSurface &surface, const VideoFrame &frame)
 {
     auto peer = d->session->rdpPeer();
     if (peer->IsWriteBlocked && peer->IsWriteBlocked(peer)) {
@@ -911,30 +1136,37 @@ void VideoStream::sendFrame(const VideoFrame &frame)
         return;
     }
 
-    if (d->surface->pendingReset) {
-        d->surface->pendingReset = false;
-        performReset(frame.size);
-    }
-    if (d->surface->surface.size != frame.size) {
-        performReset(frame.size);
+    if (d->layoutDirty || surface.pendingReset || surface.surface.size != frame.size) {
+        performReset(surface, frame.size);
+        // This frame lands on a fresh surface too
+        surface.fullDamage = true;
+        if (d->activeEncodingMode == EncodingMode::H264 && !frame.isKeyFrame) {
+            surface.awaitingKeyFrame = true;
+            scheduleRestart(surface);
+        }
     }
 
     if (d->activeEncodingMode == EncodingMode::H264) {
-        sendFrameH264(frame);
+        if (surface.awaitingKeyFrame && frame.isKeyFrame) {
+            surface.awaitingKeyFrame = false;
+        }
+        if (!surface.awaitingKeyFrame) {
+            sendFrameH264(surface, frame);
+        }
     } else if (d->activeEncodingMode == EncodingMode::Progressive) {
-        sendFrameProgressive(frame);
+        sendFrameProgressive(surface, frame);
     }
 
     QMetaObject::invokeMethod(this, &VideoStream::updateBackpressure, Qt::QueuedConnection);
 }
 
-void VideoStream::sendFrameH264(const VideoFrame &frame)
+void VideoStream::sendFrameH264(VideoStreamSurface &surface, const VideoFrame &frame)
 {
     if (frame.data.isEmpty()) {
         return;
     }
 
-    if (d->surface->surface.id == 0) {
+    if (surface.surface.id == 0) {
         qCWarning(KRDP) << "No graphics surface available for H264 frame submission";
         return;
     }
@@ -958,7 +1190,7 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
     endFramePdu.frameId = frameId;
 
     RDPGFX_SURFACE_COMMAND surfaceCommand;
-    surfaceCommand.surfaceId = d->surface->surface.id;
+    surfaceCommand.surfaceId = surface.surface.id;
     surfaceCommand.codecId = RDPGFX_CODECID_AVC420;
     surfaceCommand.contextId = 0;
     surfaceCommand.format = PIXEL_FORMAT_BGRX32;
@@ -999,7 +1231,7 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
 
     const UINT commandStatus = d->gfxContext->SurfaceCommand(d->gfxContext.get(), &surfaceCommand);
     if (commandStatus != CHANNEL_RC_OK) {
-        qCWarning(KRDP) << "SurfaceCommand failed" << commandStatus << "frameId" << frameId << "surface" << d->surface->surface.id << "encodedBytes"
+        qCWarning(KRDP) << "SurfaceCommand failed" << commandStatus << "frameId" << frameId << "surface" << surface.surface.id << "encodedBytes"
                         << frame.data.size();
     }
 
@@ -1010,20 +1242,22 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
     }
 }
 
-void VideoStream::sendFrameProgressive(const VideoFrame &frame)
+void VideoStream::sendFrameProgressive(VideoStreamSurface &surface, const VideoFrame &frame)
 {
     if (frame.image.isNull()) {
         return;
     }
 
-    if (d->surface->surface.id == 0) {
+    if (surface.surface.id == 0) {
         qCWarning(KRDP) << "No graphics surface available for progressive frame submission";
         return;
     }
 
     QImage image = frame.image.convertToFormat(QImage::Format_RGB32);
     const QRect frameRect(QPoint(0, 0), image.size());
-    auto invalidRegion = toRegion16(frame.damage, frameRect);
+    // An empty region means the whole frame
+    auto invalidRegion = toRegion16(surface.fullDamage ? QRegion() : frame.damage, frameRect);
+    surface.fullDamage = false;
     if (!invalidRegion) {
         qCWarning(KRDP) << "Failed to build invalid region for progressive frame";
         return;
@@ -1070,9 +1304,9 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
     const RECTANGLE_16 *extents = region16_extents(&*invalidRegion);
 
     RDPGFX_SURFACE_COMMAND surfaceCommand;
-    surfaceCommand.surfaceId = d->surface->surface.id;
+    surfaceCommand.surfaceId = surface.surface.id;
     surfaceCommand.codecId = RDPGFX_CODECID_CAPROGRESSIVE;
-    surfaceCommand.contextId = d->surface->surface.codecContextId;
+    surfaceCommand.contextId = surface.surface.codecContextId;
     surfaceCommand.format = PIXEL_FORMAT_BGRX32;
     surfaceCommand.left = extents->left;
     surfaceCommand.top = extents->top;
@@ -1086,7 +1320,7 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
 
     const UINT status = d->gfxContext->SurfaceFrameCommand(d->gfxContext.get(), &surfaceCommand, &startFramePdu, &endFramePdu);
     if (status != CHANNEL_RC_OK) {
-        qCWarning(KRDP) << "SurfaceFrameCommand failed" << status << "frameId" << frameId << "surface" << d->surface->surface.id << "encodedBytes"
+        qCWarning(KRDP) << "SurfaceFrameCommand failed" << status << "frameId" << frameId << "surface" << surface.surface.id << "encodedBytes"
                         << encodedSize << "damageRects" << rectCount;
         forgetPendingFrame(frameId);
     }
@@ -1103,24 +1337,26 @@ void VideoStream::forgetPendingFrame(uint32_t frameId)
 
 void VideoStream::updateBackpressure()
 {
-    if (!d->surface->encodedStream) {
-        return;
-    }
+    for (const auto &surface : d->surfaces) {
+        if (!surface->encodedStream) {
+            continue;
+        }
 
-    qsizetype pendingSendQueueCount = 0;
-    {
-        std::lock_guard lock(d->frameQueueMutex);
-        pendingSendQueueCount = d->frameQueue.count();
-    }
+        qsizetype pendingSendQueueCount = 0;
+        {
+            std::lock_guard lock(d->frameQueueMutex);
+            pendingSendQueueCount = surface->frameQueue.count();
+        }
 
-    const bool encodingPaused = d->surface->encodedStream->encoderPaused();
+        const bool encodingPaused = surface->encodedStream->encoderPaused();
 
-    if (!encodingPaused && pendingSendQueueCount > HighQueueCount) {
-        qCDebug(KRDP) << "Encoder backpressure activated" << pendingSendQueueCount;
-        d->surface->encodedStream->setEncoderPaused(true);
-    } else if (encodingPaused && pendingSendQueueCount < LowQueueCount) {
-        qCDebug(KRDP) << "Encoder backpressure released" << pendingSendQueueCount;
-        d->surface->encodedStream->setEncoderPaused(false);
+        if (!encodingPaused && pendingSendQueueCount > HighQueueCount) {
+            qCDebug(KRDP) << "Encoder backpressure activated" << pendingSendQueueCount;
+            surface->encodedStream->setEncoderPaused(true);
+        } else if (encodingPaused && pendingSendQueueCount < LowQueueCount) {
+            qCDebug(KRDP) << "Encoder backpressure released" << pendingSendQueueCount;
+            surface->encodedStream->setEncoderPaused(false);
+        }
     }
 }
 }

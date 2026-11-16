@@ -15,6 +15,7 @@
 #include <PipeWireSourceStream>
 #include <freerdp/server/rdpgfx.h>
 
+#include "MonitorLayout.h"
 #include "VideoFrame.h"
 #include "krdp_export.h"
 
@@ -90,6 +91,17 @@ public:
     void setRequestedSize(const QSize &size);
     void setPipeWireSource(quint32 nodeId, quint64 objectSerial, int fd = -1);
 
+    /**
+     * The monitor layout the client announced when connecting.
+     */
+    MonitorLayout clientMonitorLayout() const;
+    /**
+     * Use one RDPGFX surface per monitor. Monitor N is fed by setMonitorPipeWireSource(N, ...).
+     * Monitors are matched by index across layout changes.
+     */
+    void setLayout(const MonitorLayout &layout);
+    void setMonitorPipeWireSource(int index, quint32 nodeId, quint64 objectSerial);
+
     bool openChannel();
 
 private:
@@ -107,15 +119,19 @@ private:
     void onPacketReceived(const PipeWireEncodedStream::Packet &data);
     void onFrameReceived(const PipeWireFrame &frame);
     void setActiveEncodingMode(EncodingMode mode);
-    void setSize(const QSize &size);
+    void queueFrame(VideoStreamSurface *surface, const VideoFrame &frame);
+    void setSize(VideoStreamSurface *surface, const QSize &size);
     bool streamingEnabled() const;
     void failVideoInitialization();
-    void destroySurface();
-    void performReset(QSize size);
+    void destroySurface(VideoStreamSurface &surface);
+    void destroySurfaces();
+    void performReset(VideoStreamSurface &trigger, QSize size);
+    void restartSurface(VideoStreamSurface *surface);
+    void scheduleRestart(VideoStreamSurface &surface);
     bool hasInFlightCapacity() const;
-    void sendFrame(const VideoFrame &frame);
-    void sendFrameH264(const VideoFrame &frame);
-    void sendFrameProgressive(const VideoFrame &frame);
+    void sendFrame(VideoStreamSurface &surface, const VideoFrame &frame);
+    void sendFrameH264(VideoStreamSurface &surface, const VideoFrame &frame);
+    void sendFrameProgressive(VideoStreamSurface &surface, const VideoFrame &frame);
     void forgetPendingFrame(uint32_t frameId);
 
     void updateInFlightWindow();

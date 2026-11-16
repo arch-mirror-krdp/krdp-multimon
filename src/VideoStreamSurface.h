@@ -7,6 +7,8 @@
 
 #include <memory>
 
+#include <QQueue>
+
 #include <DmaBufHandler>
 #include <PipeWireEncodedStream>
 #include <PipeWireSourceStream>
@@ -47,6 +49,12 @@ public:
     QSize size;
     QSize requestedSize;
     bool pendingReset = true;
+
+    QQueue<VideoFrame> frameQueue; // guarded by VideoStream's frameQueueMutex
+    QPoint origin; // top-left in the RDPGFX output buffer
+    bool primary = true;
+    bool awaitingKeyFrame = false; // fresh RDPGFX surface: H.264 deltas would decode as garbage
+    bool fullDamage = false; // fresh RDPGFX surface: next progressive frame must cover everything
 
 private:
     VideoStream *const m_stream;
