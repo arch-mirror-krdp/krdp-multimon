@@ -993,6 +993,7 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
     const UINT startStatus = d->gfxContext->StartFrame(d->gfxContext.get(), &startFramePdu);
     if (startStatus != CHANNEL_RC_OK) {
         qCWarning(KRDP) << "StartFrame failed" << startStatus << "frameId" << frameId;
+        forgetPendingFrame(frameId);
         return;
     }
 
@@ -1005,6 +1006,7 @@ void VideoStream::sendFrameH264(const VideoFrame &frame)
     const UINT endStatus = d->gfxContext->EndFrame(d->gfxContext.get(), &endFramePdu);
     if (endStatus != CHANNEL_RC_OK) {
         qCWarning(KRDP) << "EndFrame failed" << endStatus << "frameId" << frameId;
+        forgetPendingFrame(frameId);
     }
 }
 
@@ -1086,9 +1088,17 @@ void VideoStream::sendFrameProgressive(const VideoFrame &frame)
     if (status != CHANNEL_RC_OK) {
         qCWarning(KRDP) << "SurfaceFrameCommand failed" << status << "frameId" << frameId << "surface" << d->surface->surface.id << "encodedBytes"
                         << encodedSize << "damageRects" << rectCount;
+        forgetPendingFrame(frameId);
     }
 
     region16_uninit(&*invalidRegion);
+}
+
+void VideoStream::forgetPendingFrame(uint32_t frameId)
+{
+    // An unsubmitted frame is never acknowledged; leaving it would leak in-flight window capacity
+    std::lock_guard lock(d->pendingFramesMutex);
+    d->pendingFrames.remove(frameId);
 }
 
 void VideoStream::updateBackpressure()

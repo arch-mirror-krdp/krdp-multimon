@@ -116,6 +116,7 @@ private:
     void sendFrame(const VideoFrame &frame);
     void sendFrameH264(const VideoFrame &frame);
     void sendFrameProgressive(const VideoFrame &frame);
+    void forgetPendingFrame(uint32_t frameId);
 
     void updateInFlightWindow();
     double effectiveProducerFps();
