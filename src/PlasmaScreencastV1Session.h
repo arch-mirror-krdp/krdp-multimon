@@ -35,8 +35,13 @@ public:
     void start() override;
 
     void sendEvent(const std::shared_ptr<QEvent> &event) override;
+    void setMonitorLayout(const MonitorLayout &layout) override;
 
 private:
+    QString monitorName(qsizetype index) const;
+    QString mappingId(qsizetype index) const;
+    void arrangeOutputs();
+
     class Private;
     const std::unique_ptr<Private> d;
 };

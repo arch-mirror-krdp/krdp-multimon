@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "MonitorLayout.h"
 #include "krdp_export.h"
 
 #include <memory>
@@ -62,9 +63,24 @@ public:
      */
     virtual void sendEvent(const std::shared_ptr<QEvent> &event) = 0;
 
+    /**
+     * Multi-monitor mode: monitor 0 is the virtual monitor from setVirtualMonitor(), the session
+     * creates virtual monitors for the others (matched by index across calls) and routes pointer
+     * input by monitor. Sessions that cannot create virtual monitors ignore this.
+     */
+    virtual void setMonitorLayout(const MonitorLayout &layout)
+    {
+        Q_UNUSED(layout)
+    }
+
 Q_SIGNALS:
     void started();
     void error();
+
+    /**
+     * The PipeWire stream of virtual monitor \p index (>= 1) is ready.
+     */
+    void monitorStreamStarted(int index, quint32 nodeId, quint64 objectSerial);
 
     /**
      * Emitted whenever the system's clipboard data changes.
