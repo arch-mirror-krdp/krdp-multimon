@@ -20,6 +20,7 @@ target_sources(KRdp PRIVATE
     Clipboard.h
     DisplayControl.cpp
     DisplayControl.h
+    MonitorLayout.h
     EiConnection.cpp
     EiConnection.h
     RdpConnection.cpp

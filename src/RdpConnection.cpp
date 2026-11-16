@@ -385,6 +385,11 @@ Clipboard *RdpConnection::clipboard() const
     return d->clipboard.get();
 }
 
+Server *RdpConnection::server() const
+{
+    return d->server;
+}
+
 DisplayControl *RdpConnection::displayControl() const
 {
     return d->displayControl.get();

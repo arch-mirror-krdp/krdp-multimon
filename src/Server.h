@@ -87,6 +87,12 @@ public:
 
     /** Whether to authenticate against PAM for the user running the daemon
      */
+    /**
+     * The number of monitors a client may use (1..16). Defaults to 1.
+     */
+    int maxMonitorCount() const;
+    void setMaxMonitorCount(int count);
+
     bool usePAMAuthentication() const;
     void setUsePAMAuthentication(bool usePAM);
 

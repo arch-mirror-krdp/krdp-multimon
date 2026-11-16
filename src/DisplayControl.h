@@ -7,6 +7,8 @@
 #include "freerdp/server/disp.h"
 #include <QObject>
 
+#include "MonitorLayout.h"
+
 #include "krdp_export.h"
 
 namespace KRdp
@@ -26,6 +28,7 @@ public:
 
 Q_SIGNALS:
     void requestedScreenSizeChanged(const QSize &size);
+    void requestedLayoutChanged(const KRdp::MonitorLayout &layout);
 
 private:
     RdpConnection *m_session = nullptr;

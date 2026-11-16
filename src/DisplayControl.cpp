@@ -5,6 +5,9 @@
 #include "DisplayControl.h"
 #include "PeerContext_p.h"
 #include "RdpConnection.h"
+#include "Server.h"
+
+#include <algorithm>
 
 #include <QDebug>
 #include <QSize>
@@ -17,14 +20,22 @@ using namespace KRdp;
 
 static UINT display_control_receive_monitor_layout(DispServerContext *context, const DISPLAY_CONTROL_MONITOR_LAYOUT_PDU *pdu)
 {
-    if (pdu->NumMonitors != 1) {
+    // FreeRDP already rejects layouts with more than MaxNumMonitors entries.
+    if (pdu->NumMonitors < 1) {
         return CHANNEL_RC_BAD_CHANNEL;
     }
 
-    QSize monitorSize = QSize(pdu->Monitors[0].Width, pdu->Monitors[0].Height);
+    MonitorLayout layout;
+    for (UINT32 i = 0; i < pdu->NumMonitors; ++i) {
+        const auto &monitor = pdu->Monitors[i];
+        layout.append({QRect(monitor.Left, monitor.Top, monitor.Width, monitor.Height), (monitor.Flags & DISPLAY_CONTROL_MONITOR_PRIMARY) != 0});
+    }
 
     auto c = static_cast<DisplayControl *>(context->custom);
-    Q_EMIT c->requestedScreenSizeChanged(monitorSize);
+    if (layout.size() == 1) {
+        Q_EMIT c->requestedScreenSizeChanged(layout.first().geometry.size());
+    }
+    Q_EMIT c->requestedLayoutChanged(layout);
 
     return CHANNEL_RC_OK;
 }
@@ -53,7 +64,7 @@ bool DisplayControl::initialize()
 
     m_dispManager->DispMonitorLayout = display_control_receive_monitor_layout;
 
-    m_dispManager->MaxNumMonitors = 1;
+    m_dispManager->MaxNumMonitors = std::clamp(m_session->server()->maxMonitorCount(), 1, MaximumMonitorCount);
     m_dispManager->MaxMonitorAreaFactorA = 8192;
     m_dispManager->MaxMonitorAreaFactorB = 8192;
 

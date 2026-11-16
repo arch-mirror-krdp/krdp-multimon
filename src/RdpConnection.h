@@ -105,6 +105,8 @@ public:
 
     NetworkDetection *networkDetection() const;
 
+    Server *server() const;
+
 private:
     friend BOOL peerCapabilities(freerdp_peer *);
     friend BOOL peerActivate(freerdp_peer *);

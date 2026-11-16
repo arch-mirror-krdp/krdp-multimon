@@ -29,6 +29,7 @@ public:
 
     QList<User> users;
     bool usePamAuthentication = false;
+    int maxMonitorCount = 1;
 
     std::filesystem::path tlsCertificate;
     std::filesystem::path tlsCertificateKey;
@@ -78,6 +79,16 @@ void Server::stop()
         freerdp_settings_free(d->settings);
         d->settings = nullptr;
     }
+}
+
+int Server::maxMonitorCount() const
+{
+    return d->maxMonitorCount;
+}
+
+void Server::setMaxMonitorCount(int count)
+{
+    d->maxMonitorCount = count;
 }
 
 QHostAddress Server::address() const
