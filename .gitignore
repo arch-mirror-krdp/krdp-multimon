@@ -9,3 +9,5 @@
 build*/
 CMakeLists.txt.user
 compile_commands.json
+.containerbuild/
+dist/
