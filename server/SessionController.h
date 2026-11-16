@@ -49,9 +49,10 @@ public:
 
 private:
     void onNewConnection(KRdp::RdpConnection *newConnection);
-    std::unique_ptr<KRdp::AbstractSession> makeSession();
+    std::unique_ptr<KRdp::AbstractSession> makeSession(bool forcePlasma = false);
     // One virtual monitor per client monitor: exclusive mode without an explicit monitor choice
     bool multiMonitorEnabled() const;
+    bool plasmaSessionAvailable() const;
     void updateMaxMonitorCount();
     // Lock/unlock the desktop session via logind when operating in remote-access mode.
     void setSessionLocked(bool locked);

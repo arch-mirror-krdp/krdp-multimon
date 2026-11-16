@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
 #include "SessionController.h"
+
+#include <QGuiApplication>
 #include "DisplayControl.h"
 #include "VideoStream.h"
 
@@ -188,7 +190,18 @@ void SessionController::setVirtualMonitor(const KRdp::VirtualMonitor &virtualMon
 
 bool SessionController::multiMonitorEnabled() const
 {
-    return m_operatingMode == OperationMode::RemoteAccess && m_sessionType == SessionType::Plasma && !m_virtualMonitor && !m_monitorIndex;
+    return m_operatingMode == OperationMode::RemoteAccess && plasmaSessionAvailable() && !m_virtualMonitor && !m_monitorIndex;
+}
+
+bool SessionController::plasmaSessionAvailable() const
+{
+#ifdef WITH_PLASMA_SESSION
+    // the stock service runs without --plasma; multi-monitor clients still get the Plasma session on KWin
+    return m_sessionType == SessionType::Plasma
+        || (QGuiApplication::platformName() == u"wayland"_s && qEnvironmentVariable("XDG_CURRENT_DESKTOP").contains(u"KDE"_s));
+#else
+    return false;
+#endif
 }
 
 void SessionController::updateMaxMonitorCount()
@@ -283,8 +296,18 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
             return;
         }
 
-        auto wrapper = std::make_unique<SessionWrapper>(newConnection, makeSession(), m_sni);
         KRdp::MonitorLayout clientLayout;
+        if (m_operatingMode == OperationMode::RemoteAccess && multiMonitorEnabled()) {
+            clientLayout = newConnection->videoStream()->clientMonitorLayout();
+            if (!KRdp::isValidLayout(clientLayout)) {
+                qWarning() << "krdp: invalid client monitor layout, using a single monitor";
+                clientLayout.clear();
+            } else if (m_sessionType != SessionType::Plasma && clientLayout.size() < 2) {
+                clientLayout.clear(); // single monitor keeps the portal session, as before
+            }
+        }
+        const bool multiMonitor = !clientLayout.isEmpty();
+        auto wrapper = std::make_unique<SessionWrapper>(newConnection, makeSession(multiMonitor), m_sni);
         if (m_virtualMonitor) {
             wrapper->session->setVirtualMonitor(*m_virtualMonitor);
         } else if (m_monitorIndex) {
@@ -306,16 +329,10 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
                         other->connection->close(KRdp::RdpConnection::CloseReason::OtherConnection);
                     }
                 }
-                if (multiMonitorEnabled()) {
-                    clientLayout = newConnection->videoStream()->clientMonitorLayout();
-                    if (KRdp::isValidLayout(clientLayout)) {
-                        qDebug() << "krdp: multi-monitor mode, client announced" << clientLayout.size() << "monitors";
-                        defaultMonitor.size = clientLayout.first().geometry.size();
-                        wrapper->enableMultiMonitor();
-                    } else {
-                        qWarning() << "krdp: invalid client monitor layout, using a single monitor";
-                        clientLayout.clear();
-                    }
+                if (multiMonitor) {
+                    qDebug() << "krdp: multi-monitor mode, client announced" << clientLayout.size() << "monitors";
+                    defaultMonitor.size = clientLayout.first().geometry.size();
+                    wrapper->enableMultiMonitor();
                 }
                 wrapper->session->setVirtualMonitor(defaultMonitor);
                 // DAVE I kinda feel this shouldn't be here, we should message kwin which should then do this internally
@@ -367,10 +384,10 @@ void SessionController::stopFromSNI()
     QCoreApplication::quit();
 }
 
-std::unique_ptr<KRdp::AbstractSession> SessionController::makeSession()
+std::unique_ptr<KRdp::AbstractSession> SessionController::makeSession(bool forcePlasma)
 {
 #ifdef WITH_PLASMA_SESSION
-    if (m_sessionType == SessionType::Plasma) {
+    if (m_sessionType == SessionType::Plasma || forcePlasma) {
         return std::make_unique<KRdp::PlasmaScreencastV1Session>();
     } else
 #endif
