@@ -55,9 +55,34 @@ public:
         connect(connection->clipboard(), &KRdp::Clipboard::clientDataChanged, session.get(), [clipboard = connection->clipboard(), this]() {
             session->setClipboardData(clipboard->getClipboard());
         });
-        connect(connection->displayControl(), &KRdp::DisplayControl::requestedScreenSizeChanged, connection->videoStream(), &KRdp::VideoStream::setRequestedSize);
+        connect(connection->displayControl(), &KRdp::DisplayControl::requestedScreenSizeChanged, this, [this](const QSize &size) {
+            if (!m_multiMonitor && connection) {
+                connection->videoStream()->setRequestedSize(size);
+            }
+        });
+        connect(connection->displayControl(), &KRdp::DisplayControl::requestedLayoutChanged, this, [this](const KRdp::MonitorLayout &layout) {
+            if (m_multiMonitor && connection) {
+                applyLayout(layout);
+            }
+        });
 
         connect(connection, &QObject::destroyed, this, &SessionWrapper::onConnectionDestroyed);
+    }
+
+    void enableMultiMonitor()
+    {
+        m_multiMonitor = true;
+        connect(session.get(), &KRdp::AbstractSession::monitorStreamStarted, connection->videoStream(), &KRdp::VideoStream::setMonitorPipeWireSource);
+    }
+
+    void applyLayout(const KRdp::MonitorLayout &layout)
+    {
+        if (!KRdp::isValidLayout(layout)) {
+            qWarning() << "krdp: ignoring invalid monitor layout from client with" << layout.size() << "monitors";
+            return;
+        }
+        connection->videoStream()->setLayout(layout);
+        session->setMonitorLayout(layout);
     }
 
     void onCursorUpdate(const PipeWireCursor &cursor)
@@ -96,6 +121,7 @@ public:
     QPointer<KRdp::RdpConnection> connection;
     KStatusNotifierItem *m_sni;
     bool m_sessionStarted = false;
+    bool m_multiMonitor = false;
 };
 
 SessionController::SessionController(KRdp::Server *server, SessionType sessionType)
@@ -151,11 +177,23 @@ void SessionController::switchToGreeter()
 void SessionController::setMonitorIndex(const std::optional<int> &index)
 {
     m_monitorIndex = index;
+    updateMaxMonitorCount();
 }
 
 void SessionController::setVirtualMonitor(const KRdp::VirtualMonitor &virtualMonitor)
 {
     m_virtualMonitor = virtualMonitor;
+    updateMaxMonitorCount();
+}
+
+bool SessionController::multiMonitorEnabled() const
+{
+    return m_operatingMode == OperationMode::RemoteAccess && m_sessionType == SessionType::Plasma && !m_virtualMonitor && !m_monitorIndex;
+}
+
+void SessionController::updateMaxMonitorCount()
+{
+    m_server->setMaxMonitorCount(multiMonitorEnabled() ? KRdp::MaximumMonitorCount : 1);
 }
 
 void SessionController::setQuality(const std::optional<int> &quality)
@@ -176,6 +214,7 @@ SessionController::OperationMode SessionController::operationMode() const
 void SessionController::setOperationMode(OperationMode mode)
 {
     m_operatingMode = mode;
+    updateMaxMonitorCount();
 }
 
 void SessionController::setSessionLocked(bool locked)
@@ -245,6 +284,7 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
         }
 
         auto wrapper = std::make_unique<SessionWrapper>(newConnection, makeSession(), m_sni);
+        KRdp::MonitorLayout clientLayout;
         if (m_virtualMonitor) {
             wrapper->session->setVirtualMonitor(*m_virtualMonitor);
         } else if (m_monitorIndex) {
@@ -264,6 +304,17 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
                 for (const auto &other : m_wrappers) {
                     if (other->connection) {
                         other->connection->close(KRdp::RdpConnection::CloseReason::OtherConnection);
+                    }
+                }
+                if (multiMonitorEnabled()) {
+                    clientLayout = newConnection->videoStream()->clientMonitorLayout();
+                    if (KRdp::isValidLayout(clientLayout)) {
+                        qDebug() << "krdp: multi-monitor mode, client announced" << clientLayout.size() << "monitors";
+                        defaultMonitor.size = clientLayout.first().geometry.size();
+                        wrapper->enableMultiMonitor();
+                    } else {
+                        qWarning() << "krdp: invalid client monitor layout, using a single monitor";
+                        clientLayout.clear();
                     }
                 }
                 wrapper->session->setVirtualMonitor(defaultMonitor);
@@ -297,6 +348,9 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
         });
 
         wrapper->session->start();
+        if (!clientLayout.isEmpty()) {
+            wrapper->applyLayout(clientLayout);
+        }
         m_wrappers.push_back(std::move(wrapper));
     });
 }

@@ -50,6 +50,9 @@ public:
 private:
     void onNewConnection(KRdp::RdpConnection *newConnection);
     std::unique_ptr<KRdp::AbstractSession> makeSession();
+    // One virtual monitor per client monitor: exclusive mode without an explicit monitor choice
+    bool multiMonitorEnabled() const;
+    void updateMaxMonitorCount();
     // Lock/unlock the desktop session via logind when operating in remote-access mode.
     void setSessionLocked(bool locked);
     void switchToGreeter();
