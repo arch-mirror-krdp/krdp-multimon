@@ -2,7 +2,7 @@
 # revert with `pacman -S krdp`.
 pkgname=krdp-multimon
 pkgver=6.8.3
-pkgrel=100
+pkgrel=101
 pkgdesc='Library and examples for creating an RDP server (multi-monitor fork)'
 arch=(x86_64)
 url='https://kde.org/plasma-desktop/'
