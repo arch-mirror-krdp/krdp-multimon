@@ -12,9 +12,17 @@
 #include <filesystem>
 #include <optional>
 
-#include <fcntl.h>
+#include <cerrno>
 
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <QFile>
 #include <QHostAddress>
+#include <QSslKey>
+#include <QSslSocket>
 #include <QStandardPaths>
 #include <QTcpSocket>
 #include <QTemporaryFile>
@@ -528,8 +536,53 @@ void RdpConnection::initialize()
     pthread_setname_np(d->thread.native_handle(), "krdp_session");
 }
 
+// Some clients check that the server exists by opening a connection that starts straight with a
+// TLS ClientHello instead of an X.224 Connection Request, then reconnect for the real session.
+// Windows completes that handshake, so do the same and hang up. Returns true if it was such a probe.
+static bool answerTlsProbe(int fd, const Server *server, const std::stop_token &stopToken)
+{
+    // wait in short slices so teardown is never held up by a client that sends nothing
+    pollfd pfd{fd, POLLIN, 0};
+    for (int i = 0; i < 50 && !stopToken.stop_requested(); ++i) {
+        const int result = poll(&pfd, 1, 200);
+        if (result > 0 || (result < 0 && errno != EINTR)) {
+            break;
+        }
+    }
+    unsigned char first = 0;
+    // 0x16 = TLS handshake record; an X.224 request starts with the TPKT version 0x03
+    if (!(pfd.revents & POLLIN) || recv(fd, &first, 1, MSG_PEEK) != 1 || first != 0x16) {
+        return false;
+    }
+
+    QSslSocket socket;
+    QFile keyFile(QString::fromStdString(server->tlsCertificateKey().string()));
+    if (keyFile.open(QIODevice::ReadOnly)) {
+        socket.setPrivateKey(QSslKey(&keyFile, QSsl::Rsa));
+    }
+    const auto certificates = QSslCertificate::fromPath(QString::fromStdString(server->tlsCertificate().string()));
+    if (!certificates.isEmpty()) {
+        socket.setLocalCertificate(certificates.first());
+    }
+    socket.setPeerVerifyMode(QSslSocket::VerifyNone);
+    // dup: the peer still owns fd and closes it, the socket closes its copy
+    if (socket.setSocketDescriptor(dup(fd))) {
+        socket.startServerEncryption();
+        const bool ok = socket.waitForEncrypted(5000);
+        qCDebug(KRDP) << "Answered TLS probe" << ok << socket.errorString();
+        socket.disconnectFromHost();
+    }
+    return true;
+}
+
 void RdpConnection::run(std::stop_token stopToken)
 {
+    if (answerTlsProbe(d->socketHandle, d->server, stopToken)) {
+        d->peer->Close(d->peer);
+        onClose();
+        return;
+    }
+
     auto context = reinterpret_cast<PeerContext *>(d->peer->context);
     auto channelEvent = WTSVirtualChannelManagerGetEventHandle(context->virtualChannelManager);
     BYTE lastDrdynvcState = 0xFF;
