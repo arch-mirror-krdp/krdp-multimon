@@ -7,7 +7,8 @@
 # directory's contents change, so the next arch-mirror run rebuilds even without upstream changes.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-OUT=${1:-dist/arch/pkgbuild/krdp-multimon}
+NAME=$(sed -n "s/^pkgname=//p" packaging/arch/PKGBUILD)
+OUT=${1:-dist/arch/pkgbuild/$NAME}
 SHA=$(git rev-parse --short HEAD)
 VER=$(sed -n 's/^set(PROJECT_VERSION "\(.*\)")/\1/p' CMakeLists.txt)
 git diff --quiet HEAD || echo "warning: uncommitted changes are NOT included (using HEAD $SHA)" >&2
@@ -20,4 +21,4 @@ sed -e "s/^pkgver=.*/pkgver=$VER/" \
     -e "s/^sha256sums=.*/sha256sums=($SUM)/" \
     -e "s|^source=.*|source=(krdp-\$pkgver.tar.xz)   # git archive of the multimon branch at $SHA|" \
     packaging/arch/PKGBUILD > "$OUT/PKGBUILD"
-echo "$OUT: krdp-multimon $VER from $SHA"
+echo "$OUT: $NAME $VER from $SHA"

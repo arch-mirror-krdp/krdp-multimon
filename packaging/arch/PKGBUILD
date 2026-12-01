@@ -1,14 +1,14 @@
 # krdp + multi-monitor fork. Separate name so `pacman -Syu` never swaps it back silently;
 # revert with `pacman -S krdp`.
-pkgname=krdp-multimon
-pkgver=6.8.3
-pkgrel=101
-pkgdesc='Library and examples for creating an RDP server (multi-monitor fork)'
+pkgname=krdp-multimon-tls-probe
+pkgver=6.8.4
+pkgrel=100
+pkgdesc='Library and examples for creating an RDP server (multi-monitor fork, TLS probe support)'
 arch=(x86_64)
 url='https://kde.org/plasma-desktop/'
 license=(LGPL-2.0-or-later)
 provides=("krdp=$pkgver")
-conflicts=(krdp)
+conflicts=(krdp krdp-multimon)
 depends=(freerdp glibc kcmutils kconfig kcoreaddons kcrash kguiaddons ki18n kirigami kirigami-addons
          kpipewire kstatusnotifieritem libei libstdc++ libxkbcommon pam qt6-base qt6-declarative
          qtkeychain-qt6 systemd-libs wayland)
